@@ -1,452 +1,430 @@
 const liveVideo = document.getElementById("liveVideo");
-const canvas = document.getElementById("renderCanvas");
-const ctx = canvas.getContext("2d");
+const canvas = document.getElementById("previewCanvas");
+const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
 const vuFill = document.getElementById("vuFill");
 const recBadge = document.getElementById("recBadge");
 const recTime = document.getElementById("recTime");
 const clipCount = document.getElementById("clipCount");
 const clipList = document.getElementById("clipList");
-const techInfoBadge = document.getElementById("techInfoBadge");
-const exportStatus = document.getElementById("exportStatus");
 
 const sBright = document.getElementById("sBright");
 const sContrast = document.getElementById("sContrast");
+const sSaturate = document.getElementById("sSaturate");
+const sZoom = document.getElementById("sZoom");
 
 let stream = null;
-let cameraOpening = false;
 let facingMode = "environment";
 let audioCtx, analyser, dataArray;
 let recording = false;
 let mediaRecorder = null;
+let recChunks = [];
 let recStarted = 0;
 let recTimer = null;
-let processing = false;
-let wakeLock = null;
-let emergencyClip = null;
-let cameraGeneration = 0;
+let captureStream = null;
+let lastVuUpdate = 0;
 
-const logoImg = new Image();
-logoImg.src = "assets/logo.png";
-
-const siteImg = new Image();
-siteImg.src = "assets/site.png";
-
-function storedNumber(key, fallback) {
-  const value = Number.parseFloat(localStorage.getItem(key));
-  return Number.isFinite(value) ? value : fallback;
-}
-
-let logoState = { 
-  x: storedNumber("logo_x", 30),
-  y: storedNumber("logo_y", 30),
-  w: storedNumber("logo_w", 220),
-  h: storedNumber("logo_h", 160),
-  aspect: 877 / 636,
-};
-let siteState = { 
-  x: storedNumber("site_x", 30),
-  y: storedNumber("site_y", 220),
-  w: storedNumber("site_w", 420),
-  h: storedNumber("site_h", 90),
-  aspect: 1024 / 219,
-};
-
-let activeDrag = null;
-let dragOffsetX = 0;
-let dragOffsetY = 0;
-let selectedOverlay = null;
-let pinchStart = null;
-const pointerPositions = new Map();
-
-function overlayState(name) {
-  return name === "logo" ? logoState : siteState;
-}
-
-function persistOverlay(name) {
-  const state = overlayState(name);
-  for (const key of ["x", "y", "w", "h"]) {
-    localStorage.setItem(`\( {name}_ \){key}`, String(Math.round(state[key] * 100) / 100));
-  }
-}
-
-function updateAspectFromImage(name, image) {
-  if (!image.naturalWidth || !image.naturalHeight) return;
-  const state = overlayState(name);
-  state.aspect = image.naturalWidth / image.naturalHeight;
-  state.h = state.w / state.aspect;
-}
-
-logoImg.addEventListener("load", () => updateAspectFromImage("logo", logoImg));
-siteImg.addEventListener("load", () => updateAspectFromImage("site", siteImg));
-
-const DB_NAME = "ri-camera-db";
+const DB_NAME = "ri-camera";
 const STORE = "clips";
-let libraryUrls = [];
-let libraryRenderGeneration = 0;
 
 function openDb() {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, 1);
-    req.onupgradeneeded = () => req.result.createObjectStore(STORE, { keyPath: "id" });
+    req.onupgradeneeded = () => {
+      req.result.createObjectStore(STORE, { keyPath: "id" });
+    };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
-    req.onblocked = () => reject(new Error("Închide celelalte ferestre ale aplicației și reîncearcă."));
   });
 }
 
-async function useClipsStore(mode, action) {
+async function saveClip(blob) {
   const db = await openDb();
-  return new Promise((resolve, reject) => {
-    let tx;
-    let request;
-    try {
-      tx = db.transaction(STORE, mode);
-      request = action(tx.objectStore(STORE));
-    } catch (error) {
-      db.close();
-      reject(error);
-      return;
-    }
-    tx.oncomplete = () => { db.close(); resolve(request ? request.result : undefined); };
-    tx.onerror = tx.onabort = () => {
-      db.close();
-      reject(tx.error || new Error("Arhiva nu a putut fi actualizată. Verifică spațiul liber."));
-    };
+  const clip = {
+    id: Date.now(),
+    createdAt: new Date().toISOString(),
+    size: blob.size,
+    type: blob.type || "video/webm",
+    favorite: false,
+    site: (document.getElementById("siteName").value || "santier").trim(),
+    blob,
+  };
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, "readwrite");
+    tx.objectStore(STORE).put(clip);
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error);
   });
-}
-
-async function persistClip(clip) {
-  await useClipsStore("readwrite", (store) => store.put(clip));
-  refreshLibrarySafely();
-}
-
-async function refreshLibrarySafely() {
-  try { await refreshLibrary(); }
-  catch (error) { console.warn("Arhiva nu a putut fi afișată", error); }
+  await refreshLibrary();
 }
 
 async function getClips() {
-  const clips = await useClipsStore("readonly", (store) => store.getAll());
-  return clips.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, "readonly");
+    const req = tx.objectStore(STORE).getAll();
+    req.onsuccess = () => resolve(req.result.sort((a, b) => b.id - a.id));
+    req.onerror = () => reject(req.error);
+  });
 }
 
-function extensionFor(blob) {
-  const type = blob.type.toLowerCase();
-  if (type.includes("quicktime")) return "mov";
-  if (type.includes("matroska")) return "mkv";
-  return type.includes("mp4") ? "mp4" : "webm";
+async function toggleFavorite(id) {
+  const clips = await getClips();
+  const c = clips.find((x) => x.id === id);
+  if (!c) return;
+  c.favorite = !c.favorite;
+  const db = await openDb();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, "readwrite");
+    tx.objectStore(STORE).put(c);
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error);
+  });
+  await refreshLibrary();
 }
 
-function originalFilename(clip) {
-  return clip.originalName || `RI_\( {safeFilename(clip.site)}_ \){clip.id}_original.${extensionFor(clip.blob)}`;
-}
-
-function safeFilename(value) {
-  return String(value || "santier").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").slice(0, 90);
+async function deleteClip(id) {
+  const db = await openDb();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, "readwrite");
+    tx.objectStore(STORE).delete(id);
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error);
+  });
+  await refreshLibrary();
 }
 
 async function refreshLibrary() {
-  const generation = ++libraryRenderGeneration;
-  let clips;
-  try { clips = await getClips(); }
-  catch (error) {
-    if (generation !== libraryRenderGeneration) return;
-    clipList.textContent = "Arhiva nu poate fi citită: " + error.message;
-    return;
-  }
-  if (generation !== libraryRenderGeneration) return;
-  for (const player of clipList.querySelectorAll("video")) {
-    player.pause();
-    player.removeAttribute("src");
-    player.load();
-  }
-  clipList.replaceChildren();
-  for (const url of libraryUrls) URL.revokeObjectURL(url);
-  libraryUrls = [];
+  const clips = await getClips();
   clipCount.textContent = clips.length;
+  clipList.innerHTML = "";
   if (!clips.length) {
-    const empty = document.createElement("p");
-    empty.className = "subtitle-help";
-    empty.textContent = "Niciun clip salvat încă în arhivă.";
-    clipList.appendChild(empty);
+    clipList.innerHTML = "<p class='hint'>Niciun clip încă. Filmează pe șantier și rămân aici.</p>";
     return;
   }
-  const trackedUrl = (blob) => {
-    const url = URL.createObjectURL(blob);
-    libraryUrls.push(url);
-    return url;
-  };
   for (const c of clips) {
-    const output = c.blob;
+    const url = URL.createObjectURL(c.blob);
     const el = document.createElement("div");
-    el.className = "clip-card";
-    el.dataset.clipId = c.id;
-    el.innerHTML = `
-      <video controls playsinline webkit-playsinline preload="metadata"></video>
-      <div class="clip-info"><div class="meta"><strong></strong><small></small></div></div>
-      <div class="clip-actions"></div>
-    `;
-    const player = el.querySelector("video");
-    player.src = trackedUrl(output);
-    el.querySelector("strong").textContent = "Șantier: " + c.site;
+    el.className = "clip";
     const dt = new Date(c.createdAt);
-    el.querySelector("small").textContent = `${dt.toLocaleDateString("ro-RO")} ${dt.toLocaleTimeString("ro-RO")} • ${(output.size / 1024 / 1024).toFixed(1)} MB`;
-    const actions = el.querySelector(".clip-actions");
-    const addButton = (action, label, handler, disabled = false) => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "icon-btn";
-      button.dataset.act = action;
-      button.textContent = label;
-      button.disabled = disabled;
-      button.onclick = handler;
-      actions.appendChild(button);
+    el.innerHTML = `
+      <video src="${url}" muted playsinline></video>
+      <div class="meta">
+        ${c.favorite ? "★ " : ""}${dt.toLocaleString("ro-RO")}
+        <small>${(c.size / 1024 / 1024).toFixed(1)} MB ${c.favorite ? "· CEL MAI BUN" : ""}</small>
+      </div>
+      <button class="pill" data-act="fav">${c.favorite ? "★" : "☆"}</button>
+      <button class="pill" data-act="play">▶</button>
+      <button class="pill" data-act="dl">Salvează</button>
+      <button class="pill" data-act="del">Șterge</button>
+    `;
+    const v = el.querySelector("video");
+    el.querySelector('[data-act="fav"]').onclick = () => toggleFavorite(c.id);
+    el.querySelector('[data-act="play"]').onclick = () => {
+      if (v.paused) { v.muted = false; v.play(); } else v.pause();
     };
-    const filename = `RI_\( {safeFilename(c.site)}_ \){c.id}`;
-    addButton("dl", `⬇ ${extensionFor(output).toUpperCase()}`, () => {
-      downloadBlob(output, originalFilename(c));
-    });
-    addButton("del", "🗑 Șterge", async () => {
-      if (processing || recording) return;
-      if (!confirm("Ștergi acest clip din Arhivă?")) return;
-      try {
-        await useClipsStore("readwrite", (store) => store.delete(c.id));
-        await refreshLibrary();
-      } catch (error) { alert("Clipul nu a putut fi șters: " + error.message); }
-    }, processing || recording);
+    el.querySelector('[data-act="dl"]').onclick = () => {
+      const a = document.createElement("a");
+      a.href = url;
+      const site = (c.site || "santier").replace(/\s+/g, "_");
+      a.download = `RI_${site}_${dt.toISOString().slice(0,10)}_${c.id}.webm`;
+      a.click();
+    };
+    el.querySelector('[data-act="del"]').onclick = () => deleteClip(c.id);
     clipList.appendChild(el);
   }
 }
 
-function downloadBlob(blob, filename) {
-  const href = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = href;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  setTimeout(() => URL.revokeObjectURL(href), 60000);
-}
-
-function setExportStatus(message, visible = true) {
-  exportStatus.textContent = message;
-  document.getElementById("processingNotice").classList.toggle("hidden", !visible);
-}
-
-function updateBusyUi() {
-  document.getElementById("btnRec").disabled = processing || cameraOpening || !stream || !!emergencyClip;
-  document.getElementById("btnRec").setAttribute("aria-label", recording ? "Oprește înregistrarea" : "Înregistrează");
-  document.getElementById("btnFlipBig").disabled = cameraOpening;
-}
-
-async function requestWakeLock() {
-  if (!navigator.wakeLock || document.visibilityState !== "visible" || wakeLock) return;
-  try {
-    const lock = await navigator.wakeLock.request("screen");
-    if ((!recording && !processing) || wakeLock) { await lock.release(); return; }
-    wakeLock = lock;
-  }
-  catch (_) { /* Screen wake lock is optional on older phones. */ }
-}
-
-async function releaseWakeLock() {
-  const lock = wakeLock;
-  wakeLock = null;
-  if (lock) { try { await lock.release(); } catch (_) {} }
-}
-
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && (recording || processing)) {
-    if (wakeLock && wakeLock.released) wakeLock = null;
-    requestWakeLock();
-  }
-});
-window.addEventListener("beforeunload", (event) => {
-  if (!recording && !processing && !emergencyClip) return;
-  event.preventDefault();
-  event.returnValue = "";
-});
-
 async function startCamera() {
-  if (cameraOpening) return;
-  const generation = cameraGeneration;
-  cameraOpening = true;
-  const previousStream = stream;
-  stream = null;
-  let openedStream = null;
-  try {
-    if (previousStream) previousStream.getTracks().forEach((track) => track.stop());
-    updateBusyUi();
-    openedStream = await navigator.mediaDevices.getUserMedia({
-      audio: true,
-      video: {
-        facingMode,
-        width: { ideal: 1920 },
-        height: { ideal: 1080 },
-        frameRate: { ideal: 60, min: 30 }
-      },
-    });
-    if (generation !== cameraGeneration) { openedStream.getTracks().forEach(track => track.stop()); return; }
-    liveVideo.srcObject = openedStream;
-    await liveVideo.play();
-    if (generation !== cameraGeneration) { openedStream.getTracks().forEach(track => track.stop()); liveVideo.srcObject = null; return; }
-    stream = openedStream;
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: true,
+    video: {
+      facingMode,
+      width: { ideal: 1920 },
+      height: { ideal: 1080 },
+      frameRate: { ideal: 60, min: 30 },
+    },
+  });
+  liveVideo.srcObject = stream;
+  await liveVideo.play();
 
-    const track = stream.getVideoTracks()[0];
-    const settings = track.getSettings();
-    techInfoBadge.textContent = `\( {settings.width || 1920}x \){settings.height || 1080} / ${settings.frameRate || 60} FPS`;
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  } else if (audioCtx.state === "suspended") {
+    await audioCtx.resume();
+  }
+  const src = audioCtx.createMediaStreamSource(stream);
+  analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 256;
+  src.connect(analyser);
+  dataArray = new Uint8Array(analyser.frequencyBinCount);
 
-    if (!audioCtx) {
-      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    } else if (audioCtx.state === "suspended") {
-      audioCtx.resume();
-    }
-    const src = audioCtx.createMediaStreamSource(stream);
-    analyser = audioCtx.createAnalyser();
-    analyser.fftSize = 256;
-    src.connect(analyser);
-    dataArray = new Uint8Array(analyser.frequencyBinCount);
-    monitorAudio();
-  } catch (err) {
-    if (openedStream) openedStream.getTracks().forEach((track) => track.stop());
-    if (liveVideo.srcObject === openedStream) liveVideo.srcObject = null;
-    stream = null;
-    alert("Eroare pornire cameră: " + err.message);
-  } finally {
-    cameraOpening = false;
-    updateBusyUi();
-    if (generation !== cameraGeneration && !stream) Promise.resolve().then(startCamera);
+  resizeCanvas();
+}
+
+function resizeCanvas() {
+  const maxW = canvas.clientWidth || window.innerWidth;
+  const maxH = canvas.clientHeight || window.innerHeight * 0.55;
+  const vw = liveVideo.videoWidth || 1280;
+  const vh = liveVideo.videoHeight || 720;
+  const scale = Math.min(maxW / vw, maxH / vh) || 1;
+  const nextW = Math.round(vw * scale) || maxW;
+  const nextH = Math.round(vh * scale) || maxH;
+  if (canvas.width !== nextW || canvas.height !== nextH) {
+    canvas.width = nextW;
+    canvas.height = nextH;
   }
 }
 
-function monitorAudio() {
-  if (!analyser || !dataArray) return;
-  analyser.getByteTimeDomainData(dataArray);
-  let peak = 0;
-  for (let i = 0; i < dataArray.length; i++) peak = Math.max(peak, Math.abs(dataArray[i] - 128));
-  vuFill.style.height = `${Math.min(100, Math.max(5, (peak / 128) * 140))}%`;
-  requestAnimationFrame(monitorAudio);
-}
-
-function renderFrame() {
-  if (!processing && liveVideo.readyState >= liveVideo.HAVE_CURRENT_DATA) {
-    if (canvas.width !== liveVideo.videoWidth || canvas.height !== liveVideo.videoHeight) {
-      canvas.width = liveVideo.videoWidth || 1280;
-      canvas.height = liveVideo.videoHeight || 720;
-      Object.assign(logoState, RIOverlayUtils.clampOverlay(logoState, { width: canvas.width, height: canvas.height }));
-      Object.assign(siteState, RIOverlayUtils.clampOverlay(siteState, { width: canvas.width, height: canvas.height }));
-    }
-
-    ctx.save();
-    ctx.filter = `brightness(\( {sBright.value}%) contrast( \){sContrast.value}%)`;
-    ctx.drawImage(liveVideo, 0, 0, canvas.width, canvas.height);
-    ctx.restore();
-
-    if (logoImg.complete && logoImg.naturalWidth !== 0) {
-      ctx.drawImage(logoImg, logoState.x, logoState.y, logoState.w, logoState.h);
-    }
-    if (siteImg.complete && siteImg.naturalWidth !== 0) {
-      ctx.drawImage(siteImg, siteState.x, siteState.y, siteState.w, siteState.h);
-    }
-
-    if (!recording && selectedOverlay) {
-      const state = overlayState(selectedOverlay);
-      ctx.save();
-      ctx.strokeStyle = "#e2c14a";
-      ctx.lineWidth = Math.max(2, canvas.width / 640);
-      ctx.setLineDash([10, 7]);
-      ctx.strokeRect(state.x, state.y, state.w, state.h);
-      ctx.restore();
-    }
-
-    if (document.getElementById("chkDate").checked) {
-      ctx.save();
-      ctx.font = "bold 16px Inter, sans-serif";
-      ctx.fillStyle = "#e2c14a";
-      ctx.shadowColor = "rgba(0,0,0,0.8)";
-      ctx.shadowBlur = 4;
-      const sName = document.getElementById("siteName").value || "Șantier";
-      const timeStr = new Date().toLocaleString("ro-RO");
-      ctx.fillText(`Șantier: ${sName} | ${timeStr}`, 20, canvas.height - 25);
-      ctx.restore();
-    }
-  }
-  requestAnimationFrame(renderFrame);
-}
-requestAnimationFrame(renderFrame);
-
-function getCanvasCoords(e) {
-  const rect = canvas.getBoundingClientRect();
-  const scaleX = canvas.width / rect.width;
-  const scaleY = canvas.height / rect.height;
-  const clientX = e.touches ? e.touches[0].clientX : e.clientX;
-  const clientY = e.touches ? e.touches[0].clientY : e.clientY;
-  return {
-    x: (clientX - rect.left) * scaleX,
-    y: (clientY - rect.top) * scaleY
-  };
-}
-
-function hitOverlay(pos) {
-  for (const name of ["site", "logo"]) {
-    const state = overlayState(name);
-    if (pos.x >= state.x && pos.x <= state.x + state.w && pos.y >= state.y && pos.y <= state.y + state.h) return name;
-  }
-  return null;
-}
-
-function pointerDistance() {
-  const points = [...pointerPositions.values()];
-  if (points.length < 2) return 0;
-  return Math.hypot(points[1].x - points[0].x, points[1].y - points[0].y);
-}
-
-canvas.onpointerdown = (event) => {
-  event.preventDefault();
-  const pos = getCanvasCoords(event);
-  pointerPositions.set(event.pointerId, pos);
-  try { canvas.setPointerCapture(event.pointerId); } catch (_) {}
-
-  if (!activeDrag) {
-    activeDrag = hitOverlay(pos);
-    selectedOverlay = activeDrag;
-    if (!activeDrag) return;
-    const state = overlayState(activeDrag);
-    dragOffsetX = pos.x - state.x;
-    dragOffsetY = pos.y - state.y;
-  }
-
-  if (pointerPositions.size === 2 && activeDrag) {
-    pinchStart = { distance: pointerDistance(), state: { ...overlayState(activeDrag) } };
-  }
-};
-
-canvas.onpointermove = (event) => {
-  if (!pointerPositions.has(event.pointerId) || !activeDrag) return;
-  event.preventDefault();
-  const pos = getCanvasCoords(event);
-  pointerPositions.set(event.pointerId, pos);
-  const bounds = { width: canvas.width, height: canvas.height };
-
-  if (pointerPositions.size >= 2 && pinchStart && pinchStart.distance > 0) {
-    const scaled = RIOverlayUtils.scaleOverlay(pinchStart.state, pointerDistance() / pinchStart.distance, bounds);
-    Object.assign(overlayState(activeDrag), scaled);
+function drawFrame(now = 0) {
+  const w = canvas.width;
+  const h = canvas.height;
+  if (!w || !h) {
+    requestAnimationFrame(drawFrame);
     return;
   }
 
-  const state = overlayState(activeDrag);
-  Object.assign(state, RIOverlayUtils.clampOverlay({
-    ...state,
-    x: pos.x - dragOffsetX,
-    y: pos.y - dragOffsetY,
-  }, bounds));
+  const bright = sBright.value;
+  const contrast = sContrast.value;
+  const saturate = sSaturate.value;
+  const zoom = sZoom.value / 100;
+
+  ctx.save();
+  ctx.filter = `brightness(${bright}%) contrast(${contrast}%) saturate(${saturate}%)`;
+
+  const vw = liveVideo.videoWidth || w;
+  const vh = liveVideo.videoHeight || h;
+  const zw = vw / zoom;
+  const zh = vh / zoom;
+  const sx = (vw - zw) / 2;
+  const sy = (vh - zh) / 2;
+  if (liveVideo.readyState >= 2) {
+    ctx.drawImage(liveVideo, sx, sy, zw, zh, 0, 0, w, h);
+  } else {
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, w, h);
+  }
+  ctx.restore();
+
+  if (document.getElementById("chkDate")?.checked) {
+    const site = (document.getElementById("siteName").value || "R&I").trim();
+    const d = new Date().toLocaleDateString("ro-RO");
+    ctx.save();
+    ctx.font = `600 ${Math.max(12, Math.round(w * 0.022))}px sans-serif`;
+    ctx.fillStyle = "rgba(255,255,255,.88)";
+    ctx.textAlign = "right";
+    ctx.fillText(`${site} · ${d}`, w - 12, h - 14);
+    ctx.restore();
+  }
+
+  if (analyser && dataArray && now - lastVuUpdate > 80) {
+    lastVuUpdate = now;
+    analyser.getByteTimeDomainData(dataArray);
+    let peak = 0;
+    for (let i = 0; i < dataArray.length; i += 2) {
+      const v = Math.abs(dataArray[i] - 128);
+      if (v > peak) peak = v;
+    }
+    const pct = Math.min(100, (peak / 128) * 160);
+    vuFill.style.height = `${Math.max(6, pct)}%`;
+  }
+
+  requestAnimationFrame(drawFrame);
+}
+
+function mimeType() {
+  const types = [
+    "video/webm;codecs=vp9,opus",
+    "video/webm;codecs=vp8,opus",
+    "video/webm",
+    "video/mp4",
+  ];
+  return types.find((t) => MediaRecorder.isTypeSupported(t)) || "";
+}
+
+function startRecording() {
+  captureStream = canvas.captureStream(30);
+  const audioTracks = stream.getAudioTracks();
+  if (audioTracks.length) captureStream.addTrack(audioTracks[0]);
+
+  recChunks = [];
+  mediaRecorder = new MediaRecorder(captureStream, { mimeType: mimeType(), videoBitsPerSecond: 6_000_000 });
+  mediaRecorder.ondataavailable = (e) => {
+    if (e.data && e.data.size) recChunks.push(e.data);
+  };
+  mediaRecorder.onstop = async () => {
+    const blob = new Blob(recChunks, { type: mediaRecorder.mimeType || "video/webm" });
+    await saveClip(blob);
+  };
+  mediaRecorder.start(500);
+  recording = true;
+  recStarted = Date.now();
+  recBadge.classList.remove("hidden");
+  document.getElementById("btnRec").classList.add("on");
+  recTimer = setInterval(() => {
+    const s = Math.floor((Date.now() - recStarted) / 1000);
+    const mm = String(Math.floor(s / 60)).padStart(2, "0");
+    const ss = String(s % 60).padStart(2, "0");
+    recTime.textContent = `${mm}:${ss}`;
+  }, 250);
+}
+
+function stopRecording() {
+  if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();
+  recording = false;
+  recBadge.classList.add("hidden");
+  document.getElementById("btnRec").classList.remove("on");
+  clearInterval(recTimer);
+}
+
+document.getElementById("btnRec").onclick = () => {
+  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+  recording ? stopRecording() : startRecording();
 };
 
-function finishPointer(event) {
-  pointerPositions.delete(event.pointerId);
-  if (pointerPositions.size === 0) {
-    if (activeDrag) persistOverlay(activeDrag);
-    activeDrag = null;
-    pinchStart = null;
-  } else if (
+document.getElementById("btnFlip").onclick = async () => {
+  facingMode = facingMode === "environment" ? "user" : "environment";
+  await startCamera();
+};
+
+document.getElementById("btnReset").onclick = () => {
+  sBright.value = 100;
+  sContrast.value = 100;
+  sSaturate.value = 110;
+  sZoom.value = 100;
+};
+
+document.getElementById("btnLibrary").onclick = () => {
+  document.getElementById("library").classList.remove("hidden");
+  refreshLibrary();
+};
+document.getElementById("btnCloseLib").onclick = () => {
+  document.getElementById("library").classList.add("hidden");
+};
+
+function clipFileName(c) {
+  const site = (c.site || document.getElementById("siteName").value || "santier").replace(/\s+/g, "_");
+  const day = (c.createdAt || "").slice(0, 10);
+  return `RI_${site}_${day}_${c.id}.webm`;
+}
+
+document.getElementById("btnFavExport").onclick = async () => {
+  const clips = (await getClips()).filter((c) => c.favorite);
+  if (!clips.length) {
+    alert("Marchează întâi clipurile bune cu ☆.");
+    return;
+  }
+  for (const c of clips) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(c.blob);
+    a.download = clipFileName(c);
+    a.click();
+    await new Promise((r) => setTimeout(r, 400));
+  }
+};
+
+async function renderMontage(clips) {
+  const w = 1280, h = 720, fps = 30, hold = 3.2;
+  const off = document.createElement("canvas");
+  off.width = w; off.height = h;
+  const octx = off.getContext("2d");
+  const v = document.createElement("video");
+  v.muted = true; v.playsInline = true;
+
+  const outStream = off.captureStream(fps);
+  const music = document.getElementById("musicFile").files[0];
+  let audioDest = null;
+  const actx = new (window.AudioContext || window.webkitAudioContext)();
+  audioDest = actx.createMediaStreamDestination();
+  if (music) {
+    const buf = await actx.decodeAudioData(await music.arrayBuffer());
+    const src = actx.createBufferSource();
+    src.buffer = buf;
+    const gain = actx.createGain();
+    gain.gain.value = 0.35;
+    src.connect(gain); gain.connect(audioDest);
+    src.start();
+  }
+  outStream.addTrack(audioDest.stream.getAudioTracks()[0]);
+  const chunks = [];
+  const rec = new MediaRecorder(outStream, { mimeType: mimeType(), videoBitsPerSecond: 5_000_000 });
+  rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  const stopped = new Promise((res) => { rec.onstop = res; });
+  rec.start(200);
+
+  for (const c of clips.slice().reverse()) {
+    v.src = URL.createObjectURL(c.blob);
+    await v.play().catch(() => {});
+    const t0 = performance.now();
+    while ((performance.now() - t0) / 1000 < hold) {
+      octx.fillStyle = "#000"; octx.fillRect(0, 0, w, h);
+      if (v.readyState >= 2) octx.drawImage(v, 0, 0, w, h);
+      const fade = Math.min(1, (performance.now() - t0) / 280, (hold * 1000 - (performance.now() - t0)) / 280);
+      octx.fillStyle = `rgba(0,0,0,${1 - fade})`;
+      octx.fillRect(0, 0, w, h);
+      await new Promise((r) => requestAnimationFrame(r));
+    }
+    v.pause();
+  }
+  rec.stop();
+  await stopped;
+  return new Blob(chunks, { type: rec.mimeType || "video/webm" });
+}
+
+document.getElementById("btnMontage").onclick = async () => {
+  let clips = await getClips();
+  const favs = clips.filter((c) => c.favorite);
+  if (favs.length) clips = favs;
+  if (!clips.length) { alert("Nu există clipuri de montat."); return; }
+  const btn = document.getElementById("btnMontage");
+  btn.textContent = "Bot-ul editează…";
+  try {
+    const blob = await renderMontage(clips);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    const site = (document.getElementById("siteName").value || "santier").replace(/\s+/g, "_");
+    a.download = `RI_MONTAJ_${site}_${new Date().toISOString().slice(0, 10)}.webm`;
+    a.click();
+  } catch (e) {
+    alert("Montaj eșuat: " + e.message);
+  }
+  btn.textContent = "🤖 Bot editor — montaj (2–4s, fade)";
+};
+
+document.getElementById("btnGrid").onclick = () => {
+  document.getElementById("grid").classList.toggle("hidden");
+};
+let aeLocked = false;
+document.getElementById("btnLock").onclick = async () => {
+  const track = stream?.getVideoTracks?.()[0];
+  if (!track) return;
+  aeLocked = !aeLocked;
+  try {
+    await track.applyConstraints({
+      advanced: [{ exposureMode: aeLocked ? "locked" : "continuous", focusMode: aeLocked ? "locked" : "continuous" }],
+    });
+  } catch (_) {}
+  document.getElementById("lockBadge").classList.toggle("hidden", !aeLocked);
+};
+document.getElementById("btnGloves").onclick = () => {
+  document.body.classList.toggle("gloves");
+};
+const siteEl = document.getElementById("siteName");
+siteEl.value = localStorage.getItem("ri-site") || "";
+siteEl.oninput = () => localStorage.setItem("ri-site", siteEl.value);
+
+window.addEventListener("resize", resizeCanvas);
+liveVideo.addEventListener("loadedmetadata", resizeCanvas);
+
+(async function init() {
+  try {
+    await startCamera();
+  } catch (e) {
+    alert("Trebuie permisă camera + microfonul. Deschide pagina pe HTTPS sau localhost.\n" + e.message);
+  }
+  drawFrame();
+  refreshLibrary();
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("sw.js").catch(() => {});
+  }
+})();
