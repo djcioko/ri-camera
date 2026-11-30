@@ -23,16 +23,12 @@ let recTimer = null;
 let captureStream = null;
 let lastVuUpdate = 0;
 
-// Valori netezite pentru mișcare lină (fără salturi)
-let smoothBright = 100;
-let smoothContrast = 100;
-let smoothSaturate = 110;
 let smoothZoom = 1.0;
 
 const DB_NAME = "ri-camera";
 const STORE = "clips";
 
-function lerp(current, target, factor = 0.18) {
+function lerp(current, target, factor = 0.16) {
   return current + (target - current) * factor;
 }
 
@@ -144,14 +140,19 @@ async function refreshLibrary() {
   }
 }
 
+function applyVisualCssFilter() {
+  canvas.style.filter = `brightness(${sBright.value}%) contrast(${sContrast.value}%) saturate(${sSaturate.value}%)`;
+}
+[sBright, sContrast, sSaturate].forEach((el) => el.addEventListener("input", applyVisualCssFilter));
+
 async function startCamera() {
   if (stream) stream.getTracks().forEach((t) => t.stop());
   stream = await navigator.mediaDevices.getUserMedia({
     audio: true,
     video: {
       facingMode,
-      width: { ideal: 1920 },
-      height: { ideal: 1080 },
+      width: { ideal: 1280 },
+      height: { ideal: 720 },
       frameRate: { ideal: 30, max: 30 },
     },
   });
@@ -170,6 +171,7 @@ async function startCamera() {
   dataArray = new Uint8Array(analyser.frequencyBinCount);
 
   resizeCanvas();
+  applyVisualCssFilter();
 }
 
 function resizeCanvas() {
@@ -177,7 +179,7 @@ function resizeCanvas() {
   const maxH = canvas.clientHeight || window.innerHeight * 0.55;
   const vw = liveVideo.videoWidth || 1280;
   const vh = liveVideo.videoHeight || 720;
-  const scale = Math.min(maxW / vw, maxH / vh) || 1;
+  const scale = Math.max(maxW / vw, maxH / vh) || 1;
   const nextW = Math.round(vw * scale) || maxW;
   const nextH = Math.round(vh * scale) || maxH;
   if (Math.abs(canvas.width - nextW) > 2 || Math.abs(canvas.height - nextH) > 2) {
@@ -194,27 +196,33 @@ function drawFrame(now = 0) {
     return;
   }
 
-  smoothBright = lerp(smoothBright, +sBright.value, 0.2);
-  smoothContrast = lerp(smoothContrast, +sContrast.value, 0.2);
-  smoothSaturate = lerp(smoothSaturate, +sSaturate.value, 0.2);
   smoothZoom = lerp(smoothZoom, +sZoom.value / 100, 0.14);
-
-  ctx.save();
-  ctx.filter = `brightness(${smoothBright.toFixed(1)}%) contrast(${smoothContrast.toFixed(1)}%) saturate(${smoothSaturate.toFixed(1)}%)`;
 
   const vw = liveVideo.videoWidth || w;
   const vh = liveVideo.videoHeight || h;
-  const zw = vw / smoothZoom;
-  const zh = vh / smoothZoom;
+
+  // Crop centrat păstrând aspect ratio-ul cadrului fără benzi sau distorsiuni
+  const canvasRatio = w / h;
+  const videoRatio = vw / vh;
+  let baseW = vw;
+  let baseH = vh;
+  if (videoRatio > canvasRatio) {
+    baseW = vh * canvasRatio;
+  } else {
+    baseH = vw / canvasRatio;
+  }
+
+  const zw = baseW / smoothZoom;
+  const zh = baseH / smoothZoom;
   const sx = (vw - zw) / 2;
   const sy = (vh - zh) / 2;
+
   if (liveVideo.readyState >= 2) {
     ctx.drawImage(liveVideo, sx, sy, zw, zh, 0, 0, w, h);
   } else {
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, w, h);
   }
-  ctx.restore();
 
   if (document.getElementById("chkDate")?.checked) {
     const d = new Date().toLocaleDateString("ro-RO").replace(/[ri]/gi, "");
@@ -301,6 +309,7 @@ document.getElementById("btnReset").onclick = () => {
   sContrast.value = 100;
   sSaturate.value = 110;
   sZoom.value = 100;
+  applyVisualCssFilter();
 };
 
 document.getElementById("btnLibrary").onclick = () => {
