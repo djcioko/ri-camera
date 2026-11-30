@@ -23,8 +23,18 @@ let recTimer = null;
 let captureStream = null;
 let lastVuUpdate = 0;
 
+// Valori netezite pentru mișcare lină (fără salturi)
+let smoothBright = 100;
+let smoothContrast = 100;
+let smoothSaturate = 110;
+let smoothZoom = 1.0;
+
 const DB_NAME = "ri-camera";
 const STORE = "clips";
+
+function lerp(current, target, factor = 0.18) {
+  return current + (target - current) * factor;
+}
 
 function openDb() {
   return new Promise((resolve, reject) => {
@@ -142,7 +152,7 @@ async function startCamera() {
       facingMode,
       width: { ideal: 1920 },
       height: { ideal: 1080 },
-      frameRate: { ideal: 60, min: 30 },
+      frameRate: { ideal: 30, max: 30 },
     },
   });
   liveVideo.srcObject = stream;
@@ -170,7 +180,7 @@ function resizeCanvas() {
   const scale = Math.min(maxW / vw, maxH / vh) || 1;
   const nextW = Math.round(vw * scale) || maxW;
   const nextH = Math.round(vh * scale) || maxH;
-  if (canvas.width !== nextW || canvas.height !== nextH) {
+  if (Math.abs(canvas.width - nextW) > 2 || Math.abs(canvas.height - nextH) > 2) {
     canvas.width = nextW;
     canvas.height = nextH;
   }
@@ -184,18 +194,18 @@ function drawFrame(now = 0) {
     return;
   }
 
-  const bright = sBright.value;
-  const contrast = sContrast.value;
-  const saturate = sSaturate.value;
-  const zoom = sZoom.value / 100;
+  smoothBright = lerp(smoothBright, +sBright.value, 0.2);
+  smoothContrast = lerp(smoothContrast, +sContrast.value, 0.2);
+  smoothSaturate = lerp(smoothSaturate, +sSaturate.value, 0.2);
+  smoothZoom = lerp(smoothZoom, +sZoom.value / 100, 0.14);
 
   ctx.save();
-  ctx.filter = `brightness(${bright}%) contrast(${contrast}%) saturate(${saturate}%)`;
+  ctx.filter = `brightness(${smoothBright.toFixed(1)}%) contrast(${smoothContrast.toFixed(1)}%) saturate(${smoothSaturate.toFixed(1)}%)`;
 
   const vw = liveVideo.videoWidth || w;
   const vh = liveVideo.videoHeight || h;
-  const zw = vw / zoom;
-  const zh = vh / zoom;
+  const zw = vw / smoothZoom;
+  const zh = vh / smoothZoom;
   const sx = (vw - zw) / 2;
   const sy = (vh - zh) / 2;
   if (liveVideo.readyState >= 2) {
@@ -207,13 +217,12 @@ function drawFrame(now = 0) {
   ctx.restore();
 
   if (document.getElementById("chkDate")?.checked) {
-    const site = (document.getElementById("siteName").value || "R&I").trim();
-    const d = new Date().toLocaleDateString("ro-RO");
+    const d = new Date().toLocaleDateString("ro-RO").replace(/[ri]/gi, "");
     ctx.save();
     ctx.font = `600 ${Math.max(12, Math.round(w * 0.022))}px sans-serif`;
     ctx.fillStyle = "rgba(255,255,255,.88)";
     ctx.textAlign = "right";
-    ctx.fillText(`${site} · ${d}`, w - 12, h - 14);
+    ctx.fillText(d, w - 12, h - 14);
     ctx.restore();
   }
 
